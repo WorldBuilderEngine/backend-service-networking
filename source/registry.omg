@@ -1,0 +1,343 @@
+use text.omg;
+use {omega}/language/core/collections/slice.omg as slices;
+
+public data Route [copy] {
+    service: |text|::Span;
+    endpoint: |text|::Span;
+    contract: |text|::Span;
+}
+public data Hop [copy] {
+    name: |text|::Span;
+    product: |text|::Span;
+    environment: |text|::Span;
+}
+public data Policy [copy] {
+    owner: |text|::Span;
+    publish: |text|::Span;
+    minimum: u64;
+    hops: u64;
+    metric: |text|::Span;
+    fields: u64;
+}
+public data Registry [copy] {
+    version: |text|::Span;
+    services: u64;
+    routes: u64;
+    policy: Policy;
+}
+public data Resolution [copy] {
+    case Unknown;
+    case Found(route: Route);
+}
+public data Limit [copy] {
+    case MissingPolicy;
+    case UnknownHop;
+    case Missing;
+    case TooLow;
+    case Conforms;
+}
+
+machine find(
+    data: @[u8],
+    routes: @[Route],
+    key: @[u8],
+    service: bool8,
+    count: u64
+) -> Resolution
+    requires count <= routes.length
+    terminates by count
+{
+    let found: bool8 = match count > 0 {
+        false -> false,
+        true -> {
+            let span: |text|::Span = match service {
+                true -> routes[count - 1].service,
+                false -> routes[count - 1].contract
+            };
+            |slices|::bytes_equal(|text|::view(data, span), key)
+        }
+    };
+    transition {
+        count == 0 -> Resolution::Unknown,
+        found -> Resolution::Found { route: routes[count - 1] },
+        _ -> find(data, routes, key, service, count - 1)
+    }
+}
+
+public machine resolve(
+    data: @[u8],
+    routes: @[Route],
+    contract: @[u8]
+) -> Resolution {
+    find(data, routes, contract, false, routes.length)
+}
+
+machine contracts(
+    data: @[u8],
+    cursor: @mutable |text|::Cursor,
+    routes: @mutable [Route],
+    route: Route,
+    count: u64
+) -> u64
+    requires count <= routes.length
+    terminates by routes.length - count
+{
+    let key: |text|::Span = |text|::string(data, cursor);
+    let valid: bool8 = key.end != 0 && find(data, @routes[..], |text|::view(data, key), false, count) in Resolution::Unknown;
+    match valid && count < routes.length {
+        true -> {
+            routes[count] = route;
+            routes[count].contract = key;
+        },
+        false -> {}
+    };
+    let done: bool8 = |text|::take(data, cursor, 93);
+    let more: bool8 = !done && |text|::take(data, cursor, 44);
+    transition {
+        !valid || count >= routes.length -> 0u64,
+        done -> count + 1,
+        more -> contracts(data, cursor, routes, route, count + 1),
+        _ -> 0u64
+    }
+}
+
+machine services(
+    data: @[u8],
+    cursor: @mutable |text|::Cursor,
+    routes: @mutable [Route],
+    registry: @mutable Registry,
+    count: u64
+) -> bool8
+    requires count <= routes.length
+    terminates by routes.length - count
+{
+    mutable route: Route;
+    let open: bool8 = |text|::take(data, cursor, 123);
+    route.service = |text|::value(data, cursor, "service_name");
+    let separator: bool8 = |text|::take(data, cursor, 44);
+    route.endpoint = |text|::value(data, cursor, "base_url");
+    let valid: bool8 = open && separator && route.service.end != 0 && |text|::endpoint(|text|::view(data, route.endpoint)) && find(
+        data,
+        @routes[..],
+        |text|::view(data, route.service),
+        true,
+        count
+    ) in Resolution::Unknown && |text|::take(data, cursor, 44) && |text|::key(data, cursor, "api_contracts") && |text|::take(data, cursor, 91);
+    let next: u64 = match valid {
+        true -> contracts(data, cursor, routes, route, count),
+        false -> 0u64
+    };
+    let closed: bool8 = |text|::take(data, cursor, 125);
+    let done: bool8 = |text|::take(data, cursor, 93);
+    let more: bool8 = !done && |text|::take(data, cursor, 44);
+    registry.routes = next;
+    registry.services = registry.services +% 1;
+    transition {
+        !closed || next <= count || next > routes.length -> false,
+        done -> true,
+        more -> services(data, cursor, routes, registry, next),
+        _ -> false
+    }
+}
+
+machine duplicate(
+    data: @[u8],
+    hops: @[Hop],
+    entry: Hop,
+    count: u64
+) -> bool8
+    requires count <= hops.length
+    terminates by count
+{
+    let found: bool8 = count > 0 && (|slices|::bytes_equal(|text|::view(data, hops[count - 1].name), |text|::view(data, entry.name)) || |slices|::bytes_equal(
+        |text|::view(data, hops[count - 1].environment),
+        |text|::view(data, entry.environment)
+    ));
+    transition {
+        count == 0 -> false,
+        found -> true,
+        _ -> duplicate(data, hops, entry, count - 1)
+    }
+}
+
+machine read_hops(
+    data: @[u8],
+    cursor: @mutable |text|::Cursor,
+    hops: @mutable [Hop],
+    count: u64
+) -> u64
+    requires count <= hops.length
+    terminates by hops.length - count
+{
+    mutable entry: Hop;
+    let open: bool8 = |text|::take(data, cursor, 123);
+    entry.name = |text|::value(data, cursor, "hop_name");
+    let separator: bool8 = |text|::take(data, cursor, 44);
+    entry.product = |text|::value(data, cursor, "product");
+    let comma: bool8 = |text|::take(data, cursor, 44);
+    entry.environment = |text|::value(data, cursor, "max_body_bytes_env_var");
+    let valid: bool8 = open && separator && comma && entry.name.end != 0 && entry.product.end != 0 && entry.environment.end != 0 && !duplicate(
+        data,
+        @hops[..],
+        entry,
+        count
+    ) && |text|::take(data, cursor, 125);
+    match valid && count < hops.length {
+        true -> {
+            hops[count] = entry;
+        },
+        false -> {}
+    };
+    let done: bool8 = |text|::take(data, cursor, 93);
+    let more: bool8 = !done && |text|::take(data, cursor, 44);
+    transition {
+        !valid || count >= hops.length -> 0u64,
+        done -> count + 1,
+        more -> read_hops(data, cursor, hops, count + 1),
+        _ -> 0u64
+    }
+}
+
+machine read_fields(
+    data: @[u8],
+    cursor: @mutable |text|::Cursor,
+    fields: @mutable [|text|::Span],
+    count: u64
+) -> u64
+    requires count <= fields.length
+    terminates by fields.length - count
+{
+    let name: |text|::Span = |text|::string(data, cursor);
+    match count < fields.length {
+        true -> {
+            fields[count] = name;
+        },
+        false -> {}
+    };
+    let done: bool8 = |text|::take(data, cursor, 93);
+    let more: bool8 = !done && |text|::take(data, cursor, 44);
+    transition {
+        name.end == 0 || count >= fields.length -> 0u64,
+        done -> count + 1,
+        more -> read_fields(data, cursor, fields, count + 1),
+        _ -> 0u64
+    }
+}
+
+machine policy(
+    data: @[u8],
+    cursor: @mutable |text|::Cursor,
+    hops: @mutable [Hop],
+    fields: @mutable [|text|::Span],
+    result_policy: @mutable Policy
+) -> bool8 {
+    let open: bool8 = |text|::key(data, cursor, "publish_ingress_policy") && |text|::take(data, cursor, 123);
+    result_policy.owner = |text|::value(data, cursor, "policy_owner_product");
+    let comma: bool8 = |text|::take(data, cursor, 44);
+    result_policy.publish = |text|::value(data, cursor, "publish_api_contract");
+    let limit: bool8 = |text|::take(data, cursor, 44) && |text|::key(data, cursor, "default_max_body_bytes");
+    result_policy.minimum = |text|::positive(data, cursor);
+    let list: bool8 = |text|::take(data, cursor, 44) && |text|::key(data, cursor, "required_hops") && |text|::take(data, cursor, 91);
+    result_policy.hops = read_hops(data, cursor, hops, 0);
+    let observability: bool8 = |text|::take(data, cursor, 44) && |text|::key(data, cursor, "observability") && |text|::take(data, cursor, 123);
+    result_policy.metric = |text|::value(data, cursor, "rejection_metric_name");
+    let logs: bool8 = |text|::take(data, cursor, 44) && |text|::key(data, cursor, "rejection_log_fields") && |text|::take(data, cursor, 91);
+    result_policy.fields = read_fields(data, cursor, fields, 0);
+    open && comma && limit && list && observability && logs && result_policy.owner.end != 0 && result_policy.publish.end != 0 && result_policy.minimum > 0
+        && result_policy.hops > 0 && result_policy.metric.end != 0 && result_policy.fields > 0 && |text|::take(data, cursor, 125) && |text|::take(
+        data,
+        cursor,
+        125
+    )
+}
+
+public machine load(
+    data: @[u8],
+    routes: @mutable [Route],
+    hops: @mutable [Hop],
+    fields: @mutable [|text|::Span]
+) -> Registry {
+    mutable document: Registry;
+    mutable cursor: |text|::Cursor;
+    let open: bool8 = |text|::take(data, @mutable cursor, 123);
+    document.version = |text|::value(data, @mutable cursor, "version");
+    let valid: bool8 = open && document.version.end != 0 && |text|::take(data, @mutable cursor, 44) && |text|::key(data, @mutable cursor, "services")
+        && |text|::take(data, @mutable cursor, 91) && services(data, @mutable cursor, routes, @mutable document, 0) && (!|text|::take(data, @mutable cursor, 44)
+        || policy(data, @mutable cursor, hops, fields, @mutable document.policy)) && |text|::take(data, @mutable cursor, 125) && |text|::end(data, @cursor);
+    let parsed: Registry = match valid {
+        true -> document,
+        false -> zero_value::<Registry>()
+    };
+    parsed
+}
+
+public machine limit(
+    policy: Policy,
+    configured: u64
+) -> Limit {
+    transition {
+        policy.minimum == 0 -> Limit::MissingPolicy,
+        configured == 0 -> Limit::Missing,
+        configured < policy.minimum -> Limit::TooLow,
+        _ -> Limit::Conforms
+    }
+}
+
+public machine hop_limit(
+    data: @[u8],
+    policy: Policy,
+    hops: @[Hop],
+    name: @[u8],
+    configured: u64
+) -> Limit {
+    transition {
+        policy.minimum == 0 -> Limit::MissingPolicy,
+        policy.hops > hops.length -> Limit::Missing,
+        _ -> search(data, policy, hops, name, configured, policy.hops)
+    }
+
+    machine search(
+        data: @[u8],
+        policy: Policy,
+        hops: @[Hop],
+        name: @[u8],
+        configured: u64,
+        remaining: u64
+    ) -> Limit
+        requires remaining <= hops.length
+        terminates by remaining
+    {
+        let matched: bool8 = remaining > 0 && |slices|::bytes_equal(name, |text|::view(data, hops[remaining - 1].name));
+        transition {
+            remaining == 0 -> Limit::UnknownHop,
+            matched -> limit(policy, configured),
+            _ -> search(data, policy, hops, name, configured, remaining - 1)
+        }
+    }
+}
+
+public machine all_limits(
+    policy: Policy,
+    values: @[u64]
+) -> Limit {
+    transition {
+        policy.minimum == 0 -> Limit::MissingPolicy,
+        policy.hops == 0 || policy.hops != values.length -> Limit::Missing,
+        _ -> scan(policy, values, values.length)
+    }
+
+    machine scan(
+        policy: Policy,
+        values: @[u64],
+        remaining: u64
+    ) -> Limit
+        requires remaining <= values.length
+        terminates by remaining
+    {
+        transition {
+            remaining == 0 -> Limit::Conforms,
+            values[remaining - 1] < policy.minimum -> limit(policy, values[remaining - 1]),
+            _ -> scan(policy, values, remaining - 1)
+        }
+    }
+}

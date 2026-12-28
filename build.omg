@@ -1,0 +1,27 @@
+use check.omg as app;
+use {omega}/build/dependency.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/process_authority.omg as streams;
+use {omega}/language/core/process/process_exit.omg as process;
+
+machine build(
+    builder: @mutable BuildPlan
+) {
+    builder.product = BuildProduct::Application { name: "registry_check" };
+    let services: [BoundaryServiceReference; 6] = [
+        Build::service::<|streams|::StandardOutput>(builder),
+        Build::service::<|process|::ProcessExit>(builder),
+        Build::service::<|fs|::FilesystemContentRead>(builder),
+        Build::service::<|fs|::FilesystemContentWrite>(builder),
+        Build::service::<|fs|::FilesystemMetadataMutation>(builder),
+        Build::service::<|fs|::FilesystemNamespaceMutation>(builder)
+    ];
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Bundled { name: "system" }), @services[..]);
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: "source" }));
+    Build::bind(builder, windows_x86_64::ProgramEntry, |app|::main);
+    Build::bind(builder, windows_arm64::ProgramEntry, |app|::main);
+    Build::bind(builder, linux_x86_64::ProgramEntry, |app|::main);
+    Build::bind(builder, linux_arm64::ProgramEntry, |app|::main);
+    Build::bind(builder, macos_arm64::ProgramEntry, |app|::main);
+    Build::bind(builder, macos_x86_64::ProgramEntry, |app|::main);
+}

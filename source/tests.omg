@@ -1,0 +1,103 @@
+use registry.omg;
+use text.omg;
+public trait Registry {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    valid: bool8
+)
+    crashes? Trap
+{
+    transition valid {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+public machine addresses()
+    satisfies Registry::run
+    crashes? Trap
+{
+    expect(|text|::endpoint("http://service.test:8786"));
+    expect(|text|::endpoint("https://localhost"));
+    expect(!|text|::endpoint("http://:8791") && !|text|::endpoint("http://bad:65536"));
+    expect(!|text|::endpoint("http://host..domain") && !|text|::endpoint("file:///etc"));
+    mutable cursor: |text|::Cursor;
+    expect(|text|::positive(" 128 ", @mutable cursor) == 128);
+}
+
+machine parse(
+    data: @[u8]
+) -> |registry|::Registry {
+    mutable routes: [|registry|::Route; 8];
+    mutable hops: [|registry|::Hop; 4];
+    mutable fields: [|text|::Span; 8];
+    |registry|::load(data, @mutable routes[..], @mutable hops[..], @mutable fields[..])
+}
+
+public machine documents()
+    satisfies Registry::run
+    crashes? Trap
+{
+    let ok: |registry|::Registry = parse("{\"version\":\"v1\",\"services\":[{\"service_name\":\"a\",\"base_url\":\"http://localhost:80\",\"api_contracts\":[\"a\",\"b\"]}]}");
+    expect(ok.routes == 2 && ok.services == 1);
+    let invalid: |registry|::Registry = parse("{\"version\":\"v1\",\"services\":[]}");
+    expect(invalid.routes == 0);
+}
+
+public machine duplicates()
+    satisfies Registry::run
+    crashes? Trap
+{
+    let same_service: |registry|::Registry = parse("{\"version\":\"1\",\"services\":[{\"service_name\":\"a\",\"base_url\":\"http://a\",\"api_contracts\":[\"a\"]},{\"service_name\":\"a\",\"base_url\":\"http://b\",\"api_contracts\":[\"b\"]}]}");
+    let same_route: |registry|::Registry = parse("{\"version\":\"1\",\"services\":[{\"service_name\":\"a\",\"base_url\":\"http://a\",\"api_contracts\":[\"a\"]},{\"service_name\":\"b\",\"base_url\":\"http://b\",\"api_contracts\":[\"a\"]}]}");
+    expect(same_service.routes == 0 && same_route.routes == 0);
+}
+
+public machine edge_limits()
+    satisfies Registry::run
+    crashes? Trap
+{
+    let data: @[u8] = "{\"version\":\"1\",\"services\":[{\"service_name\":\"data\",\"base_url\":\"https://local\",\"api_contracts\":[\"publish\"]}],\"publish_ingress_policy\":{\"policy_owner_product\":\"mesh\",\"publish_api_contract\":\"publish\",\"default_max_body_bytes\":128,\"required_hops\":[{\"hop_name\":\"edge\",\"product\":\"edge\",\"max_body_bytes_env_var\":\"A\"},{\"hop_name\":\"gateway\",\"product\":\"gateway\",\"max_body_bytes_env_var\":\"B\"}],\"observability\":{\"rejection_metric_name\":\"rejected\",\"rejection_log_fields\":[\"requestId\"]}}}";
+    mutable routes: [|registry|::Route; 1];
+    mutable hops: [|registry|::Hop; 2];
+    mutable fields: [|text|::Span; 1];
+    let result_data: |registry|::Registry = |registry|::load(data, @mutable routes[..], @mutable hops[..], @mutable fields[..]);
+    expect(result_data.routes == 1 && result_data.policy.minimum == 128 && result_data.policy.fields == 1);
+    expect(|registry|::resolve(data, @routes[..], "publish") in |registry|::Resolution::Found);
+    expect(|registry|::resolve(data, @routes[..], "unknown") in |registry|::Resolution::Unknown);
+    expect(|registry|::hop_limit(data, result_data.policy, @hops[..], "gateway", 128) in |registry|::Limit::Conforms);
+    expect(|registry|::hop_limit(data, result_data.policy, @hops[..], "unknown", 128) in |registry|::Limit::UnknownHop);
+    expect(|registry|::hop_limit(data, result_data.policy, @hops[..], "edge", 127) in |registry|::Limit::TooLow);
+    let limits: [u64; 2] = [128, 129];
+    expect(|registry|::all_limits(result_data.policy, @limits[..]) in |registry|::Limit::Conforms);
+    expect(|registry|::all_limits(result_data.policy, @limits[0..1]) in |registry|::Limit::Missing);
+    let small: [u64; 2] = [128, 127];
+    expect(|registry|::all_limits(result_data.policy, @small[..]) in |registry|::Limit::TooLow);
+    let truncated: |registry|::Registry = |registry|::load(data, @mutable routes[..], @mutable hops[0..1], @mutable fields[..]);
+    expect(truncated.routes == 0);
+}
+
+public machine limits()
+    satisfies Registry::run
+    crashes? Trap
+{
+    expect(|text|::number("18446744073709551615") == 18446744073709551615u64);
+    expect(|text|::number("18446744073709551616") == 0 && |text|::number("128MB") == 0);
+    mutable empty: |registry|::Policy;
+    expect(|registry|::limit(empty, 100) in |registry|::Limit::MissingPolicy);
+}
+
+public machine malformed()
+    satisfies Registry::run
+    crashes? Trap
+{
+    let trailing: |registry|::Registry = parse("{\"version\":\"1\",\"services\":[{\"service_name\":\"a\",\"base_url\":\"http://a\",\"api_contracts\":[\"a\"]}]}junk");
+    let empty: |registry|::Registry = parse("{\"version\":\"1\",\"services\":[{\"service_name\":\"a\",\"base_url\":\"http://a\",\"api_contracts\":[]}]}");
+    let invalid: |registry|::Registry = parse("{\"version\":\"1\",\"services\":[{\"service_name\":\"a\",\"base_url\":\"local\",\"api_contracts\":[\"a\"]}]}");
+    expect(trailing.routes == 0 && empty.routes == 0 && invalid.routes == 0);
+}

@@ -1,0 +1,67 @@
+use registry.omg;
+public data Group [copy] {
+    case AnonymousRead;
+    case Gateway;
+    case Internal;
+    case Storage;
+}
+
+public machine name(
+    index: u64
+) -> @[u8] {
+    let key: @[u8] = match index {
+        1 -> "worldbuilder.discovery.home_feed.v1",
+        2 -> "worldbuilder.discovery.catalog.v1",
+        3 -> "worldbuilder.discovery.detail.v1",
+        4 -> "worldbuilder.discovery.schema.v1",
+        5 -> "worldbuilder.discovery.play-session.get.v1",
+        6 -> "worldbuilder.discovery.publish.create.v1",
+        7 -> "worldbuilder.property-map.load.v1",
+        8 -> "worldbuilder.property-map.save.v1",
+        9 -> "worldbuilder.auth.register.v1",
+        10 -> "worldbuilder.auth.login.v1",
+        11 -> "worldbuilder.auth.refresh.v1",
+        12 -> "worldbuilder.auth.guest-upgrade.v1",
+        13 -> "worldbuilder.accounts.internal-bootstrap.v1",
+        14 -> "worldbuilder.accounts.get-by-id.v1",
+        15 -> "worldbuilder.accounts.get-by-identity.v1",
+        16 -> "worldbuilder.accounts.update.v1",
+        17 -> "worldbuilder.identity.profile.upsert.v1",
+        18 -> "worldbuilder.identity.profile.get.v1",
+        19 -> "worldbuilder.identity.policy-evaluation.v1",
+        20 -> "worldbuilder.experience.asset.exists.v1",
+        21 -> "worldbuilder.experience.asset.blob.v1",
+        _ -> ""
+    };
+    key
+}
+
+public machine missing(
+    data: @[u8],
+    routes: @[|registry|::Route],
+    group: Group
+) -> u64 {
+    transition group {
+        Group::AnonymousRead -> scan(data, routes, 1, 5),
+        Group::Gateway -> scan(data, routes, 1, 12),
+        Group::Internal -> scan(data, routes, 13, 19),
+        Group::Storage -> scan(data, routes, 20, 21)
+    }
+
+    machine scan(
+        data: @[u8],
+        routes: @[|registry|::Route],
+        index: u64,
+        last: u64
+    ) -> u64
+        requires index <= last
+        terminates by last - index
+    {
+        let unknown: bool8 = |registry|::resolve(data, routes, name(index)) in |registry|::Resolution::Unknown;
+        transition {
+            unknown -> index,
+            index == last -> 0u64,
+            _ -> scan(data, routes, index + 1, last)
+        }
+    }
+}

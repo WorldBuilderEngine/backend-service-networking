@@ -1,0 +1,75 @@
+use {service_networking}/registry.omg;
+use {service_networking}/contracts.omg;
+use {service_networking}/text.omg;
+use {system}/filesystem/filesystem.omg as files;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/console/console.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/process_authority.omg as streams;
+use {omega}/language/core/process/process_exit.omg as process;
+
+machine check(
+    data: @[u8]
+) -> bool8
+    reaches |streams|::StandardOutput
+{
+    mutable routes: [|registry|::Route; 128];
+    mutable hops: [|registry|::Hop; 16];
+    mutable fields: [|text|::Span; 32];
+    let registry: |registry|::Registry = |registry|::load(data, @mutable routes[..], @mutable hops[..], @mutable fields[..]);
+    let valid: bool8 = match registry.routes > 0 && registry.routes <= 128 && registry.policy.minimum == 134217728 && registry.policy.hops == 3 {
+        false -> false,
+        true -> {
+            let registered: @[|registry|::Route] = @routes[0..registry.routes];
+            let policy: |registry|::Policy = registry.policy;
+            let gateway: u64 = |contracts|::missing(data, registered, |contracts|::Group::Gateway);
+            let storage: u64 = |contracts|::missing(data, registered, |contracts|::Group::Storage);
+            match gateway != 0 {
+                true -> {
+                    |console|::Console::write("First unregistered gateway contract: ");
+                    |console|::Console::write_line(|contracts|::name(gateway));
+                },
+                false -> {}
+            };
+            match storage != 0 {
+                true -> {
+                    |console|::Console::write("First unregistered storage contract: ");
+                    |console|::Console::write_line(|contracts|::name(storage));
+                },
+                false -> {}
+            };
+            |contracts|::missing(data, registered, |contracts|::Group::AnonymousRead) == 0 && |contracts|::missing(
+                data,
+                registered,
+                |contracts|::Group::Internal
+            ) == 0 && |registry|::hop_limit(data, policy, @hops[..], "backend-edge", 134217728) in |registry|::Limit::Conforms && |registry|::hop_limit(
+                data,
+                policy,
+                @hops[..],
+                "backend-gateway",
+                134217728
+            ) in |registry|::Limit::Conforms && |registry|::hop_limit(data, policy, @hops[..], "backend-data-center", 134217728) in |registry|::Limit::Conforms
+                && |registry|::resolve(data, registered, |text|::view(data, registry.policy.publish)) in |registry|::Resolution::Found
+        }
+    };
+    valid
+}
+
+public machine main()
+    reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |streams|::StandardOutput + |process|::ProcessExit
+    blocks?
+    terminates?
+{
+    mutable bytes: [u8; 65536];
+    let valid: bool8 = match blocks? |files|::Filesystem::read_all("deploy/k8s/registry.json" as + |paths|::Path, @mutable bytes[..], 65536) {
+        |files|::IoResult::Ok { count } -> count < 65536 && check(@bytes[0..count]),
+        _ -> false
+    };
+    match valid {
+        true -> |console|::Console::write_line("Validated offline registry, read routes, internal routes and publish policy."),
+        false -> {
+            |console|::Console::write_line("Invalid or unreadable registry.");
+            |process|::ProcessExit::exit_process(1);
+        }
+    };
+}

@@ -1,0 +1,8 @@
+use tests.omg;
+
+machine build(
+    builder: @mutable BuildPlan
+) {
+    builder.product = BuildProduct::Package { name: "service_networking" };
+    _ = builder.tests.group::<|tests|::Registry::run>();
+}
