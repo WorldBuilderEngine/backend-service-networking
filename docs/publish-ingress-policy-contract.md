@@ -20,9 +20,9 @@ Required hop mappings:
 - `backend-data-center` -> `WORLD_BUILDER_DATA_CENTER_MAX_JSON_BODY_BYTES`
 
 ## Conformance Checks
-Use `ServiceMeshRegistry` guardrails:
-- Startup: `ensure_publish_ingress_hop_limit_from_environment(hop_name)`
-- CI/Deploy: `ensure_publish_ingress_all_hops_conform(...)`
+Use the Omega registry checks after loading the policy.
+- At startup, pass a named hop and the parsed runtime value to `hop_limit`.
+- For deployment checks, pass runtime values in registry order to `all_limits`.
 
 Both checks fail fast when any hop value is below the policy.
 

@@ -1,0 +1,221 @@
+use {omega}/language/core/collections/slice.omg as slices;
+public data Span [copy] {
+    start: u64;
+    end: u64;
+}
+public data Cursor {
+    offset: u64;
+}
+
+public machine view<'input>(
+    data: @'input [u8],
+    span: Span
+) -> @'input [u8] {
+    let value: @[u8] = match span.start <= span.end && span.end <= data.length {
+        true -> @data[span.start..span.end],
+        false -> @data[0..0]
+    };
+    value
+}
+
+machine skip(
+    data: @[u8],
+    offset: u64
+) -> u64
+    requires offset <= data.length
+    ensures result <= data.length
+    terminates by data.length - offset
+{
+    transition {
+        offset == data.length -> offset,
+        data[offset] == 32 || data[offset] == 9 || data[offset] == 10 || data[offset] == 13 -> skip(data, offset + 1),
+        _ -> offset
+    }
+}
+
+public machine take(
+    data: @[u8],
+    cursor: @mutable Cursor,
+    expected: u8
+) -> bool8 {
+    let found: bool8 = match cursor.offset <= data.length {
+        false -> false,
+        true -> {
+            let next: u64 = skip(data, cursor.offset);
+            match next < data.length && data[next] == expected {
+                true -> {
+                    cursor.offset = next + 1;
+                    true
+                },
+                false -> {
+                    cursor.offset = next;
+                    false
+                }
+            }
+        }
+    };
+    found
+}
+
+public machine end(
+    data: @[u8],
+    cursor: @Cursor
+) -> bool8 {
+    cursor.offset <= data.length && skip(data, cursor.offset) == data.length
+}
+
+// Registry strings are unescaped tokens. Reject embedded whitespace,
+// controls and escapes instead of resolving a partly decoded identifier.
+machine token(
+    data: @[u8],
+    index: u64
+) -> bool8
+    requires index <= data.length
+    terminates by data.length - index
+{
+    transition {
+        index == data.length -> index != 0,
+        data[index] <= 32 || data[index] == 92 || data[index] >= 127 -> false,
+        _ -> token(data, index + 1)
+    }
+}
+
+public machine string(
+    data: @[u8],
+    cursor: @mutable Cursor
+) -> Span {
+    mutable span: Span;
+    match take(data, cursor, 34) && cursor.offset <= data.length {
+        true -> {
+            let start: u64 = cursor.offset;
+            let close: u64 = |slices|::find_byte(data, 34, start);
+            match close < data.length && token(@data[start..close], 0) {
+                true -> {
+                    span.start = start;
+                    span.end = close;
+                    cursor.offset = close + 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    span
+}
+
+public machine key(
+    data: @[u8],
+    cursor: @mutable Cursor,
+    name: @[u8]
+) -> bool8 {
+    let span: Span = string(data, cursor);
+    |slices|::bytes_equal(view(data, span), name) && take(data, cursor, 58)
+}
+
+public machine value(
+    data: @[u8],
+    cursor: @mutable Cursor,
+    name: @[u8]
+) -> Span {
+    let span: Span = match key(data, cursor, name) {
+        true -> string(data, cursor),
+        false -> zero_value::<Span>()
+    };
+    span
+}
+
+machine digits(
+    data: @[u8],
+    index: u64,
+    stop: u64,
+    total: u64
+) -> u64
+    requires index <= stop && stop <= data.length
+    terminates by stop - index
+{
+    transition {
+        index == stop -> total,
+        data[index] < 48 || data[index] > 57 -> 0u64,
+        total > 1844674407370955161u64 || (total == 1844674407370955161u64 && data[index] > 53) -> 0u64,
+        _ -> digits(data, index + 1, stop, total *% 10 +% ((data[index] - 48) as u64))
+    }
+}
+
+public machine number(
+    data: @[u8]
+) -> u64 {
+    digits(data, 0, data.length, 0)
+}
+
+machine finish(
+    data: @[u8],
+    index: u64
+) -> u64
+    requires index <= data.length
+    ensures result >= index && result <= data.length
+    terminates by data.length - index
+{
+    transition {
+        index == data.length || data[index] < 48 || data[index] > 57 -> index,
+        _ -> finish(data, index + 1)
+    }
+}
+
+public machine positive(
+    data: @[u8],
+    cursor: @mutable Cursor
+) -> u64 {
+    let parsed: u64 = match cursor.offset <= data.length {
+        false -> 0u64,
+        true -> {
+            let first: u64 = skip(data, cursor.offset);
+            let last: u64 = finish(data, first);
+            cursor.offset = last;
+            match first < last && data[first] != 48 {
+                true -> digits(data, first, last, 0),
+                false -> 0u64
+            }
+        }
+    };
+    parsed
+}
+
+public machine endpoint(
+    value: @[u8]
+) -> bool8 {
+    let first: u64 = match {
+        |slices|::bytes_starts_with(value, "http://") -> 7u64,
+        |slices|::bytes_starts_with(value, "https://") -> 8u64,
+        _ -> 0u64
+    };
+    let valid: bool8 = first != 0 && first < value.length && host (value, first, 0);
+    valid
+
+    machine host(
+        value: @[u8],
+        index: u64,
+        label: u64
+    ) -> bool8
+        requires index <= value.length
+        terminates by value.length - index
+    {
+        let previous_dash: bool8 = index > 0 && value[index - 1] == 45;
+        let part: bool8 = label > 0 && !previous_dash;
+        transition {
+            index == value.length -> part,
+            value[index] == 58 && part -> port(@value[index + 1..value.length]),
+            value[index] == 46 && part -> host (value, index + 1, 0),
+            label >= 63 -> false,
+            (value[index] >= 48 && value[index] <= 57) || (value[index] >= 65 && value[index] <= 90) || (value[index] >= 97 && value[index] <= 122) || (label > 0 && value[index] == 45) ->
+                host (value, index + 1, label + 1),
+            _ -> false
+        }
+    }
+
+    machine port(
+        value: @[u8]
+    ) -> bool8 {
+        let parsed: u64 = number(value);
+        parsed > 0 && parsed <= 65535
+    }
+}
